@@ -16,6 +16,12 @@
         class="latency-state text-base-content h-3 w-3"
       />
       <div
+        v-else-if="state === 'failed'"
+        class="latency-state tabular-nums"
+      >
+        -1
+      </div>
+      <div
         v-else
         ref="latencyRef"
         class="latency-state tabular-nums"
@@ -30,7 +36,7 @@
 import { NOT_CONNECTED } from '@/constant'
 import { getColorForLatency } from '@/helper'
 import { useTooltip } from '@/composables/use-tooltip'
-import { getHistoryByName, getLatencyByName } from '@/assembly/proxies'
+import { getHistoryByName, getLatencyByName, isLatencyFailedByName } from '@/assembly/proxies'
 import { BoltIcon } from '@heroicons/vue/24/outline'
 import { CountUp } from 'countup.js'
 import dayjs from 'dayjs'
@@ -51,8 +57,13 @@ const handlerHistoryTip = (e: Event) => {
     const latency = document.createElement('div')
 
     time.textContent = dayjs(item.time).format('YYYY-MM-DD HH:mm:ss')
-    latency.textContent = item.delay + 'ms'
-    latency.className = getColorForLatency(item.delay)
+    if (item.delay === NOT_CONNECTED) {
+      latency.textContent = '-1'
+      latency.className = 'text-error'
+    } else {
+      latency.textContent = item.delay + 'ms'
+      latency.className = getColorForLatency(item.delay)
+    }
 
     itemDiv.classList.add('flex', 'items-center', 'gap-2')
     itemDiv.append(time, latency)
@@ -73,6 +84,7 @@ const props = defineProps<{
 }>()
 const latencyRef = ref<HTMLElement | null>(null)
 const latency = computed(() => getLatencyByName(props.name ?? '', props.groupName))
+const isFailed = computed(() => isLatencyFailedByName(props.name ?? '', props.groupName))
 let countUp: CountUp | null = null
 let shownLatency = latency.value
 
@@ -101,6 +113,12 @@ watch(
 )
 
 watch(latency, (value) => {
+  if (value === NOT_CONNECTED) {
+    shownLatency = NOT_CONNECTED
+    countUp = null
+    return
+  }
+
   const el = latencyRef.value
 
   if (!el) return
@@ -115,16 +133,19 @@ onUnmounted(() => {
   countUp = null
 })
 
-const color = computed(() => {
-  return getColorForLatency(latency.value)
-})
-
-type LatencyState = 'loading' | 'empty' | 'value'
+type LatencyState = 'loading' | 'empty' | 'failed' | 'value'
 
 const state = computed<LatencyState>(() => {
   if (props.loading) return 'loading'
-  if (latency.value === NOT_CONNECTED || !latency.value) return 'empty'
+  if (latency.value === NOT_CONNECTED || !latency.value) {
+    return isFailed.value ? 'failed' : 'empty'
+  }
   return 'value'
+})
+
+const color = computed(() => {
+  if (state.value === 'failed') return 'text-error'
+  return getColorForLatency(latency.value)
 })
 </script>
 

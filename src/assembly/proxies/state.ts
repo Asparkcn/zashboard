@@ -40,7 +40,45 @@ export const getLatencyFromHistory = (history?: Proxy['history']) => {
 
 const DEFAULT_TEST_URL_BUCKET = ''
 
-const latencyMapCache = new Map<string, ComputedRef<LatencyMap>>()
+type LatencyBucketState = {
+  latencies: LatencyMap
+  failed: Set<string>
+}
+
+const latencyStateCache = new Map<string, ComputedRef<LatencyBucketState>>()
+
+type LocalLatencyRecord = {
+  entry: Proxy['history'][number]
+  baselineStamp: string
+  protectZeroOverwrite: boolean
+}
+
+const backendHistoryStamps = new Map<string, string>()
+const localLatencyRecords = new Map<string, LocalLatencyRecord>()
+let activeLatencyTestCount = 0
+
+const getLatencyRecordKey = (proxyName: string, bucket = DEFAULT_TEST_URL_BUCKET) =>
+  `${proxyName}\0${bucket}`
+
+const getHistoryStamp = (history?: Proxy['history']) => {
+  const item = last(history)
+
+  return item ? `${item.time}|${item.delay}` : ''
+}
+
+export const beginLatencyTestBatch = () => {
+  activeLatencyTestCount++
+}
+
+export const endLatencyTestBatch = () => {
+  activeLatencyTestCount = Math.max(0, activeLatencyTestCount - 1)
+}
+
+export const resetLocalLatencyRecords = () => {
+  backendHistoryStamps.clear()
+  localLatencyRecords.clear()
+  activeLatencyTestCount = 0
+}
 
 const readHistory = (proxyName: string, testUrl: string) => {
   const proxyNode = proxyMap.value[proxyName]
@@ -51,7 +89,15 @@ const readHistory = (proxyName: string, testUrl: string) => {
     }
 
     if (proxyNode.extra) {
-      return proxyNode.extra[testUrl]?.history
+      const directHistory = proxyNode.extra[testUrl]?.history
+
+      if (directHistory?.length) {
+        return directHistory
+      }
+
+      const nowNode = proxyMap.value[getNowProxyNodeName(proxyName)]
+
+      return nowNode?.extra?.[testUrl]?.history
     }
   }
 
@@ -60,25 +106,33 @@ const readHistory = (proxyName: string, testUrl: string) => {
 
 const latencyScope = effectScope(true)
 
-const getLatencyMap = (testUrl: string) => {
-  let latencyMap = latencyMapCache.get(testUrl)
+const getLatencyState = (testUrl: string) => {
+  let state = latencyStateCache.get(testUrl)
 
-  if (!latencyMap) {
-    latencyMap = latencyScope.run(() =>
-      computed(() => {
-        const result: LatencyMap = new Map()
+  if (!state) {
+    state = latencyScope.run(() =>
+      computed<LatencyBucketState>(() => {
+        const latencies: LatencyMap = new Map()
+        const failed = new Set<string>()
 
         for (const name of Object.keys(proxyMap.value)) {
-          result.set(name, getLatencyFromHistory(readHistory(name, testUrl)))
+          const history = readHistory(name, testUrl)
+          const delay = getLatencyFromHistory(history)
+
+          latencies.set(name, delay)
+
+          if (delay === NOT_CONNECTED && history?.length && isLatencyTestable(name)) {
+            failed.add(name)
+          }
         }
 
-        return result
+        return { latencies, failed }
       }),
     )!
-    latencyMapCache.set(testUrl, latencyMap)
+    latencyStateCache.set(testUrl, state)
   }
 
-  return latencyMap
+  return state
 }
 
 const getTestUrlBucket = (groupName?: string) => {
@@ -90,10 +144,16 @@ const getTestUrlBucket = (groupName?: string) => {
 }
 
 export const latencyMapOf = (groupName?: MaybeRefOrGetter<string | undefined>) =>
-  computed(() => getLatencyMap(getTestUrlBucket(toValue(groupName))).value)
+  computed(() => getLatencyState(getTestUrlBucket(toValue(groupName))).value.latencies)
 
 export const getLatencyByName = (proxyName: string, groupName?: string) => {
-  return getLatencyMap(getTestUrlBucket(groupName)).value.get(proxyName) ?? NOT_CONNECTED
+  return (
+    getLatencyState(getTestUrlBucket(groupName)).value.latencies.get(proxyName) ?? NOT_CONNECTED
+  )
+}
+
+export const isLatencyFailedByName = (proxyName: string, groupName?: string) => {
+  return getLatencyState(getTestUrlBucket(groupName)).value.failed.has(proxyName)
 }
 
 export const getHistoryByName = (proxyName: string, groupName?: string) => {
@@ -108,7 +168,12 @@ export const getHistoryByName = (proxyName: string, groupName?: string) => {
     if (!proxyNode?.extra) {
       const nowNode = proxyMap.value[getNowProxyNodeName(proxyName)]
 
-      return nowNode?.history
+      if (!nowNode) {
+        return []
+      }
+
+      nowNode.history ??= []
+      return nowNode.history
     }
 
     if (!proxyNode.extra?.[url]) {
@@ -118,12 +183,143 @@ export const getHistoryByName = (proxyName: string, groupName?: string) => {
       }
     }
 
-    return proxyNode?.extra?.[url]?.history
+    proxyNode.extra[url].history ??= []
+    return proxyNode.extra[url].history
   }
 
   const nowNode = proxyMap.value[getNowProxyNodeName(proxyName)]
 
-  return nowNode?.history
+  if (!nowNode) {
+    return []
+  }
+
+  nowNode.history ??= []
+  return nowNode.history
+}
+
+export const recordLocalLatency = (proxyName: string, delay: number, groupName?: string) => {
+  const useExtraBucket = Boolean(
+    groupName &&
+    independentLatencyTest.value &&
+    can('independentLatency') &&
+    proxyMap.value[proxyName]?.extra,
+  )
+  const targetName = useExtraBucket ? proxyName : getNowProxyNodeName(proxyName)
+
+  if (!targetName) {
+    return
+  }
+
+  const bucket = useExtraBucket ? getTestUrl(groupName) : DEFAULT_TEST_URL_BUCKET
+  const entry = {
+    time: new Date().toISOString(),
+    delay,
+  }
+  const history = getHistoryByName(proxyName, groupName)
+
+  history.push(entry)
+
+  const key = getLatencyRecordKey(targetName, bucket)
+
+  localLatencyRecords.set(key, {
+    entry,
+    baselineStamp: backendHistoryStamps.get(key) ?? '',
+    protectZeroOverwrite: delay > NOT_CONNECTED,
+  })
+}
+
+const shouldPreserveLocalRecord = (
+  record: LocalLatencyRecord,
+  rawStamp: string,
+  rawHistory?: Proxy['history'],
+) => {
+  if (rawStamp === record.baselineStamp) {
+    if (activeLatencyTestCount === 0) {
+      record.protectZeroOverwrite = false
+    }
+    return true
+  }
+
+  if (record.entry.delay === NOT_CONNECTED && !rawHistory?.length) {
+    record.baselineStamp = rawStamp
+    return true
+  }
+
+  const rawDelay = getLatencyFromHistory(rawHistory)
+  const shouldProtectZero = activeLatencyTestCount > 0 || record.protectZeroOverwrite
+
+  if (activeLatencyTestCount === 0) {
+    record.protectZeroOverwrite = false
+  }
+
+  if (record.entry.delay > NOT_CONNECTED && rawDelay === NOT_CONNECTED && shouldProtectZero) {
+    record.baselineStamp = rawStamp
+    return true
+  }
+
+  return false
+}
+
+export const syncFetchedProxyHistory = (nextProxyMap: Record<string, Proxy>) => {
+  for (const [name, proxy] of Object.entries(nextProxyMap)) {
+    proxy.history ??= []
+
+    const defaultKey = getLatencyRecordKey(name)
+    const rawDefaultStamp = getHistoryStamp(proxy.history)
+
+    backendHistoryStamps.set(defaultKey, rawDefaultStamp)
+
+    const defaultRecord = localLatencyRecords.get(defaultKey)
+
+    if (defaultRecord) {
+      if (shouldPreserveLocalRecord(defaultRecord, rawDefaultStamp, proxy.history)) {
+        proxy.history = [...proxy.history, defaultRecord.entry]
+      } else {
+        localLatencyRecords.delete(defaultKey)
+      }
+    }
+
+    if (proxy.extra) {
+      for (const [url, extraState] of Object.entries(proxy.extra)) {
+        backendHistoryStamps.set(
+          getLatencyRecordKey(name, url),
+          getHistoryStamp(extraState?.history),
+        )
+      }
+    }
+  }
+
+  for (const [key, record] of localLatencyRecords.entries()) {
+    const separatorIndex = key.indexOf('\0')
+    const bucket = key.slice(separatorIndex + 1)
+
+    if (bucket === DEFAULT_TEST_URL_BUCKET) {
+      continue
+    }
+
+    const targetName = key.slice(0, separatorIndex)
+    const proxy = nextProxyMap[targetName]
+
+    if (!proxy) {
+      continue
+    }
+
+    const rawExtraHistory = proxy.extra?.[bucket]?.history
+    const rawExtraStamp = getHistoryStamp(rawExtraHistory)
+
+    backendHistoryStamps.set(key, rawExtraStamp)
+
+    if (shouldPreserveLocalRecord(record, rawExtraStamp, rawExtraHistory)) {
+      proxy.extra ??= {}
+      proxy.extra[bucket] = {
+        ...proxy.extra[bucket],
+        alive: record.entry.delay > NOT_CONNECTED,
+        history: [...(rawExtraHistory ?? []), record.entry],
+      }
+    } else {
+      localLatencyRecords.delete(key)
+    }
+  }
 }
 
 export const getIPv6ByName = (proxyName: string) => {
@@ -185,9 +381,15 @@ export const isLatencyTestable = (name: string) => {
 }
 
 export const getProviderNameByProxy = (proxyName: string) => {
-  const hinted = proxyMap.value[proxyName]?.['provider-name']
+  const proxyNode = proxyMap.value[proxyName]
 
-  if (hinted) {
+  if (proxyNode) {
+    const hinted = proxyNode['provider-name']
+
+    if (!hinted) {
+      return ''
+    }
+
     return proxyProviederList.value.some((provider) => provider.name === hinted) ? hinted : ''
   }
 

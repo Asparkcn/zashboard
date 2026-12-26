@@ -7,7 +7,13 @@ import { automaticDisconnection, iconReflectList, IPv6test } from '@/store/setti
 import type { Proxy } from '@/types'
 import { last } from 'lodash'
 import { initSmartWeights } from './smart'
-import { IPv6Map, proxyGroupList, proxyMap, proxyProviederList } from './state'
+import {
+  IPv6Map,
+  proxyGroupList,
+  proxyMap,
+  proxyProviederList,
+  syncFetchedProxyHistory,
+} from './state'
 
 const getIPv6FromExtra = (proxy: Proxy) => {
   const ipv6History = proxy.extra?.[IPV6_TEST_URL]?.history
@@ -34,14 +40,39 @@ export const fetchProxies = async () => {
   for (const provider of providers) {
     for (const proxy of provider.proxies) {
       proxy['provider-name'] ||= provider.name
+      const existing = allProviderProxies[proxy.name]
+
+      if (existing?.history?.length && !proxy.history?.length) {
+        proxy.history = existing.history
+      }
       allProviderProxies[proxy.name] = proxy
     }
   }
 
-  proxyMap.value = {
+  const nextProxyMap: Record<string, Proxy> = {
     ...allProviderProxies,
-    ...proxies,
   }
+
+  for (const [name, proxy] of Object.entries(proxies)) {
+    const providerProxy = allProviderProxies[name]
+
+    if (providerProxy) {
+      if (!proxy.history?.length && providerProxy.history?.length) {
+        proxy.history = providerProxy.history
+      }
+      if (providerProxy.extra) {
+        proxy.extra = {
+          ...providerProxy.extra,
+          ...proxy.extra,
+        }
+      }
+    }
+
+    nextProxyMap[name] = proxy
+  }
+
+  syncFetchedProxyHistory(nextProxyMap)
+  proxyMap.value = nextProxyMap
   proxyGroupList.value = Object.values(proxies)
     .filter((proxy) => proxy.all?.length && proxy.name !== GLOBAL)
     .sort((prev, next) => {
